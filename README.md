@@ -12,7 +12,7 @@ A normal Telegram bot sees only what people send to the bot. This server signs i
 
 <picture>
   <source media="(min-width: 640px)" srcset=".github/readme/gate.svg">
-  <img alt="Terminal: > send_message(chat=&quot;...&quot;, text=&quot;...&quot;) / REFUSED. 'send_message' changes the real Telegram account. Ask the human to approve, then call again with confirm=true." src=".github/readme/gate-phone.svg" width="100%">
+  <img alt="Terminal: You: send_message(chat=&quot;...&quot;, text=&quot;...&quot;) / REFUSED. 'send_message' changes the real Telegram account. Ask the human to approve, then call again with confirm=true." src=".github/readme/gate-phone.svg" width="100%">
 </picture>
 
 <sub>A real refusal from the server.</sub>
