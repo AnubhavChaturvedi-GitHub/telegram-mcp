@@ -3,9 +3,13 @@
 The gate: generated code is NEVER executed at generation time. It is parsed,
 scanned, and shown to you in full before a single line runs. You tap, it loads.
 
-Hard boundary: a plugin may do anything with your Telegram client, but it may
-not shell out, eval strings, open sockets or touch the filesystem. That is the
-line between "a new Telegram capability" and "a remote shell on your Mac".
+The boundary: a plugin may do anything with your Telegram client, but it may
+not shell out, eval strings, open sockets or open files. That is the line
+between "a new Telegram capability" and "a remote shell on your Mac".
+
+audit() reads the source and refuses what it does not know: only the modules in
+ALLOWED_MODULES can be imported. It is a strong filter, not a sealed room, and
+the client itself can still send or save a file. So read the code before you tap.
 """
 import ast
 import re
@@ -25,13 +29,50 @@ META = {}         # name -> meta dict
 PROPOSALS = {}    # name -> source awaiting approval
 _client = None
 
+# The only modules a plugin may import. Everything else is refused, known or not.
+ALLOWED_MODULES = {
+    "telethon", "asyncio", "json", "re", "datetime", "time", "math", "random",
+    "collections", "itertools", "functools", "statistics", "textwrap", "html",
+    "base64", "hashlib", "unicodedata", "zoneinfo", "enum", "decimal", "uuid",
+}
+# Modules that hang on allowed ones (telethon.utils.os, json.codecs, ...).
 BANNED_MODULES = {
     "os", "sys", "subprocess", "shutil", "socket", "requests", "urllib",
     "urllib2", "http", "ftplib", "telnetlib", "pty", "ctypes", "pickle",
     "marshal", "importlib", "builtins", "webbrowser", "smtplib", "paramiko",
+    "io", "codecs", "pathlib", "tempfile", "glob", "ssl", "signal", "inspect",
+    "runpy", "multiprocessing", "threading", "concurrent", "sqlite3",
+    "mimetypes", "logging", "linecache", "tokenize", "platform", "posix",
 }
 BANNED_CALLS = {"eval", "exec", "compile", "__import__", "open", "input",
-                "globals", "locals", "vars", "setattr", "delattr"}
+                "globals", "locals", "vars", "setattr", "delattr",
+                "breakpoint", "help"}
+# Attributes that start a program, open a connection or reach the interpreter.
+BANNED_ATTRS = {
+    "create_subprocess_exec", "create_subprocess_shell", "subprocess_exec",
+    "subprocess_shell", "open_connection", "open_unix_connection",
+    "start_server", "start_unix_server", "create_connection", "create_server",
+    "create_unix_connection", "create_unix_server", "create_datagram_endpoint",
+    "connect_read_pipe", "connect_write_pipe", "system", "popen",
+    "gi_frame", "cr_frame", "ag_frame", "tb_frame", "gi_code", "cr_code",
+    "ag_code", "f_globals", "f_locals", "f_builtins", "f_back",
+}
+
+
+def _dunder(name):
+    return len(name) > 4 and name.startswith("__") and name.endswith("__")
+
+
+def _attribute_problem(name):
+    """Why an attribute may not be used, or None."""
+    if _dunder(name):
+        return f"touches dunder {name}"
+    if name in BANNED_MODULES or name in BANNED_ATTRS:
+        return f"reaches {name}"
+    if name in BANNED_CALLS - {"compile", "input", "help"}:     # re.compile is fine
+        return f"reaches {name}()"
+    return None
+
 
 TEMPLATE = '''META = {
     "name": "%(name)s",
@@ -60,26 +101,44 @@ def audit(source):
     except SyntaxError as exc:
         return [f"does not parse: {exc}"]
 
+    checked = set()     # getattr names that are part of a call we have looked at
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
-                if a.name.split(".")[0] in BANNED_MODULES:
+                parts = a.name.split(".")
+                if parts[0] not in ALLOWED_MODULES or any(map(_attribute_problem, parts[1:])):
                     problems.append(f"imports {a.name}")
         elif isinstance(node, ast.ImportFrom):
-            if (node.module or "").split(".")[0] in BANNED_MODULES:
-                problems.append(f"imports from {node.module}")
-        elif isinstance(node, ast.Call):
-            fn = node.func
-            nm = getattr(fn, "id", None) or getattr(fn, "attr", None)
-            if nm in BANNED_CALLS:
-                problems.append(f"calls {nm}()")
+            parts = (node.module or "").split(".")
+            if node.level or parts[0] not in ALLOWED_MODULES or any(map(_attribute_problem, parts[1:])):
+                problems.append(f"imports from {node.module or '.'}")
+            for a in node.names:
+                if a.name == "*" or _attribute_problem(a.name):
+                    problems.append(f"imports {a.name} from {node.module or '.'}")
+        elif isinstance(node, ast.Call) and getattr(node.func, "id", None) == "getattr":
+            # getattr(user, "username", None) is normal; a computed name hides what it reads.
+            checked.add(node.func)
+            name = node.args[1] if len(node.args) > 1 else None
+            if not (isinstance(name, ast.Constant) and isinstance(name.value, str)):
+                problems.append("calls getattr() with a computed name")
+            elif _attribute_problem(name.value):
+                problems.append(_attribute_problem(name.value))
         elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("__") and node.attr.endswith("__"):
-                problems.append(f"touches dunder {node.attr}")
+            if _attribute_problem(node.attr):
+                problems.append(_attribute_problem(node.attr))
+        elif isinstance(node, ast.MatchClass):
+            problems += filter(None, map(_attribute_problem, node.kwd_attrs))
+        elif isinstance(node, ast.Name):
+            # The bare name is enough: run = eval; run("...")
+            if node.id in BANNED_CALLS:
+                problems.append(f"uses {node.id}()")
+            elif _dunder(node.id):
+                problems.append(f"touches dunder {node.id}")
+            elif node.id == "getattr" and node not in checked:
+                problems.append("passes getattr around")
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            v = node.value
-            if len(v) > 4 and v.startswith("__") and v.endswith("__"):
-                problems.append(f"dunder string '{v}', that is a sandbox escape")
+            if _dunder(node.value):
+                problems.append(f"dunder string '{node.value}', that is a sandbox escape")
 
     names = {n.name for n in ast.walk(tree)
              if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
